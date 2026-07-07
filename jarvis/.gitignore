@@ -1,0 +1,13 @@
+# Voice biometrics and cached models never enter version control (spec §5.1)
+voiceprint/
+models/
+
+# Runtime
+logs/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets
+.env

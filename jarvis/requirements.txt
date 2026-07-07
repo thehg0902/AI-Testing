@@ -1,0 +1,19 @@
+# Pinned at install time (spec §1.5). Captured 2026-07-07 via pip freeze.
+#
+# On Tim's machine install torch/torchaudio as CPU wheels (smaller, no CUDA):
+#   pip install torch==2.12.1 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+# then:
+#   pip install -r requirements.txt
+#
+# After ANY mic or room change: re-run enroll.py --append and calibrate.py.
+
+torch==2.12.1
+torchaudio==2.11.0
+speechbrain==1.1.0
+huggingface-hub==1.22.0
+numpy==2.4.6
+soundfile==0.14.0
+pyyaml==6.0.3
+
+# dev/test
+pytest==9.1.1
