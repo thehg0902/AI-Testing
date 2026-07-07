@@ -26,6 +26,29 @@ ROOT = Path(__file__).resolve().parent
 LOG = ROOT / "logs" / "voice_gate.log"
 GRAMMAR = {"stop": "stop", "new topic": "new_topic", "go to sleep": "sleep"}
 
+_NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+              "seven": 7, "eight": 8, "nine": 9, "ten": 10, "fifteen": 15,
+              "twenty": 20, "thirty": 30, "sixty": 60}
+
+
+def parse_guest_command(text: str):
+    """'guest mode for ten minutes' -> ('on', 10); 'end guest mode' -> ('off', 0);
+    None if the utterance is not a guest command."""
+    low = text.lower()
+    if "guest mode" not in low:
+        return None
+    if any(w in low for w in ("end", "stop", "cancel", "off")):
+        return ("off", 0)
+    minutes = None
+    for tok in low.replace("-", " ").split():
+        if tok.isdigit():
+            minutes = int(tok)
+            break
+        if tok in _NUM_WORDS:
+            minutes = _NUM_WORDS[tok]
+            break
+    return ("on", minutes)
+
 
 def load_config() -> dict:
     cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
@@ -55,8 +78,8 @@ class RejectedRing:
 
 class Pipeline:
     def __init__(self, cfg: dict, gate: VoiceGate | None = None, transcribe=None,
-                 brain=None, speak=None, canned=None, capture=None, clock=None,
-                 log_path: Path | None = None):
+                 brain=None, guest_brain=None, speak=None, canned=None,
+                 capture=None, clock=None, log_path: Path | None = None):
         self.cfg = cfg
         self.vg = cfg["voice_gate"]
         self.enabled = bool(self.vg["enabled"])
@@ -67,9 +90,24 @@ class Pipeline:
         self._canned = canned or (lambda key: None)
         self._capture = capture or (lambda: (None, 0.0))
         self._clock = clock or time.monotonic
+        self._brain_guest = guest_brain            # structural Q&A-only Brain (T6)
         self._log_path = log_path or LOG
         self._window_until = 0.0
+        self._guest_until = 0.0
         self.rejected_ring = RejectedRing()
+
+    # ── guest mode (spec §4.4 / T6) ──────────────────────────────────────
+
+    def guest_active(self) -> bool:
+        return self._clock() < self._guest_until
+
+    def check_guest_expiry(self) -> bool:
+        """Call each loop tick; announces expiry exactly once."""
+        if self._guest_until and not self.guest_active():
+            self._guest_until = 0.0
+            self._canned("guest_off")
+            return True
+        return False
 
     # ── trust window (spec §4.3.4) ───────────────────────────────────────
 
@@ -151,6 +189,15 @@ class Pipeline:
                     self._log("accept_soft", res.score, voiced_s, "grammar", wav, True)
                     return {"action": "local_command", "command": cmd,
                             "decision": "accept_soft"}
+            # Guest mode (T6): non-Tim voices get Q&A through the structurally
+            # tool-stripped guest Brain. Transcription here is by the owner's
+            # explicit, spoken, hard-verified grant — not a privacy breach.
+            if self.guest_active() and self._brain_guest is not None:
+                self._log("accept_soft", res.score, voiced_s, "guest", wav, True)
+                reply = self._brain_guest.respond(self._transcribe(wav))
+                self._speak(reply)
+                return {"action": "answered", "decision": "accept_soft",
+                        "tier": "guest", "reply": reply}
             self._log(res.decision, res.score, voiced_s, "fresh", wav, False)
             if self.vg["policy"]["unverified"] == "canned":
                 self._canned("rejected")
@@ -171,6 +218,25 @@ class Pipeline:
         if low in GRAMMAR:
             return {"action": "local_command", "command": GRAMMAR[low],
                     "decision": res.decision}
+
+        # Guest-mode control is an always-hard operation (§4.3.6 / §4.4):
+        # a soft/window verification may not toggle it.
+        gcmd = parse_guest_command(text)
+        if gcmd is not None:
+            if res.decision != "accept_hard":
+                self._speak("Guest mode needs a fresh hard verification — say that again.")
+                return {"action": "declined", "decision": res.decision}
+            if gcmd[0] == "off":
+                self._guest_until = 0.0
+                self._canned("guest_off")
+                return {"action": "guest_off", "decision": res.decision}
+            max_min = int(self.vg["policy"]["guest_mode_max_min"])
+            minutes = min(gcmd[1] or max_min, max_min)
+            self._guest_until = self._clock() + minutes * 60
+            self._speak(f"Guest mode on for {minutes} minutes.")
+            return {"action": "guest_on", "minutes": minutes,
+                    "decision": res.decision}
+
         reply = self._brain.respond(text)
         self._speak(reply)
         return {"action": "answered", "decision": res.decision, "reply": reply}
@@ -190,16 +256,23 @@ def run():  # pragma: no cover — hardware loop, exercised on the owner's machi
         t = gate.warm()
         print(f"Voice gate ready ({t:.1f}s load).")
 
+    from brain import GUEST_TOOLSET
+    guest_extra = ("\n\nYou may be serving a GUEST session: answer general "
+                   "questions helpfully, and decline anything needing Tim's "
+                   "tools or data with: \"That needs Tim.\"")
     pipe = Pipeline(
         cfg, gate=gate,
         transcribe=lambda w: stt.transcribe(w, cfg),
         brain=Brain(cfg),
+        guest_brain=Brain(cfg, allowed_tools=GUEST_TOOLSET, mcp_servers=[],
+                          system_extra=guest_extra),
         speak=lambda t: voice.speak(t, cfg),
         canned=lambda k: voice.speak_canned(k, cfg),
         capture=lambda: ears.record_utterance(cfg["audio"]["vad_silence_ms"]))
 
     print("Jarvis online. Press Enter to talk (push-to-talk), Ctrl-C to quit.")
     while True:
+        pipe.check_guest_expiry()
         input()
         ears.beep()
         wav, voiced_s = ears.record_utterance(cfg["audio"]["vad_silence_ms"])
