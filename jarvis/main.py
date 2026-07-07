@@ -241,6 +241,61 @@ class Pipeline:
         self._speak(reply)
         return {"action": "answered", "decision": res.decision, "reply": reply}
 
+    # ── liveness challenge for destructive tools (spec T7) ───────────────
+
+    def liveness_confirm(self, tool: str, args: dict) -> bool:
+        """Wired as Brain.confirm_destructive. Random 4-digit spoken code;
+        the reply must (a) HARD-verify, (b) not be a replay, (c) contain the
+        code digits in order — all within 15 s. Any failure cancels."""
+        from liveness import code_to_words, generate_code, transcript_matches_code
+
+        if not self.enabled:
+            # v1 fallback: plain spoken yes/no confirm (gate off = v1 behavior).
+            self._speak(f"Confirm {tool}? Say yes to proceed.")
+            wav, _ = self._capture()
+            return wav is not None and \
+                "yes" in self._transcribe(wav).lower()
+
+        code = generate_code()
+        self._speak(f"To confirm, say: {code_to_words(code)}")
+        deadline = self._clock() + 15.0
+        wav, voiced_s = self._capture()
+
+        def fail(reason: str) -> bool:
+            self._log_event("liveness", "liveness_fail", float("nan"),
+                            voiced_s if wav is not None else 0.0,
+                            wav, reason=reason)
+            self._canned("cancelled")
+            return False
+
+        if wav is None or self._clock() > deadline:
+            return fail("timeout")
+        res, wav_eff, v_eff = self.verify_utterance(wav, voiced_s, require_hard=True)
+        if res.decision == "replay_block":
+            return fail("replay_block")
+        if res.decision != "accept_hard":
+            return fail(f"verify_{res.decision}")
+        if not transcript_matches_code(self._transcribe(wav_eff), code):
+            return fail("wrong_code")
+        # Burn this reply so recording it buys an attacker nothing (T7 exit).
+        self.gate.register_accept_hash(wav_eff)
+        self._log_event("liveness", "liveness_pass", res.score, v_eff, wav_eff)
+        return True
+
+    def _log_event(self, event: str, decision: str, score: float,
+                   voiced_s: float, wav, reason: str = ""):
+        rec = {
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "event": event, "decision": decision,
+            "score": None if score != score else round(score, 3),
+            "voiced_s": round(voiced_s, 1),
+            "reason": reason,
+            "wav_sha1": VoiceGate._wav_sha1(wav) if wav is not None else None,
+        }
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self._log_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
 
 def run():  # pragma: no cover — hardware loop, exercised on the owner's machine
     import ears
@@ -263,12 +318,13 @@ def run():  # pragma: no cover — hardware loop, exercised on the owner's machi
     pipe = Pipeline(
         cfg, gate=gate,
         transcribe=lambda w: stt.transcribe(w, cfg),
-        brain=Brain(cfg),
+        brain=None,  # set below — Brain needs pipe.liveness_confirm (T7)
         guest_brain=Brain(cfg, allowed_tools=GUEST_TOOLSET, mcp_servers=[],
                           system_extra=guest_extra),
         speak=lambda t: voice.speak(t, cfg),
         canned=lambda k: voice.speak_canned(k, cfg),
         capture=lambda: ears.record_utterance(cfg["audio"]["vad_silence_ms"]))
+    pipe._brain = Brain(cfg, confirm_destructive=pipe.liveness_confirm)
 
     print("Jarvis online. Press Enter to talk (push-to-talk), Ctrl-C to quit.")
     while True:
