@@ -15,5 +15,10 @@ numpy==2.4.6
 soundfile==0.14.0
 pyyaml==6.0.3
 
+# v1 pipeline (capture / VAD / STT) — reused by enroll.py and main.py
+sounddevice==0.5.5
+silero-vad==6.2.1
+faster-whisper==1.2.1
+
 # dev/test
 pytest==9.1.1
