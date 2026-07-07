@@ -25,7 +25,7 @@ brain:
 
 # ── v2 voice gate (spec §5.2, exact block) ──────────────────────────────
 voice_gate:
-  enabled: false                # flips to true in T5 after integration
+  enabled: true                 # flipped on in T5; false = exact v1 passthrough (rollback, §9) after integration
   model: ecapa                  # ecapa | eagle (T8) | resemblyzer (fallback)
   accept_threshold: 0.40        # PLACEHOLDER — overwritten by calibrate.py
   reject_threshold: 0.28        # PLACEHOLDER — overwritten by calibrate.py
